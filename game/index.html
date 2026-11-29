@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tumbleforge — build it, break it, launch it</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #141c26;
+    height: 100%;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 1280 / 768));
+    height: min(100vh, calc(100vw * 768 / 1280));
+    image-rendering: auto;
+    touch-action: none;
+    cursor: crosshair;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="768"></canvas>
+<script type="module">
+  import { bootGame } from './src/main.js';
+  bootGame(document.getElementById('game'));
+</script>
+</body>
+</html>
