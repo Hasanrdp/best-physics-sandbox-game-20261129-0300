@@ -1,120 +1,109 @@
-// Synthesized sound effects for Tumbleforge: every sound is made with the
-// Web Audio API, so the game ships no audio files at all. All calls are
-// safe to make before any user gesture — they no-op until the player
-// interacts — and shot mode never creates an audio context.
-
-export function createAudio(enabled) {
-  const audio = {
-    enabled: !!enabled,
-    ctx: null,
-    master: null,
-  };
+// Procedural sound for Tumbleforge: no audio files, just a small WebAudio
+// synth. Everything is a short burst or slide, and the mixer only wakes up
+// after the first user gesture, so the game never tries to play before the
+// browser allows it. Muting flips one gain node.
+export function createAudio() {
+  let ctx = null;
+  let master = null;
+  let muted = false;
+  // The last time each sound played, in milliseconds: a tower coming down
+  // fires a dozen break events in one frame, and they should sound like
+  // one crack, not a machine gun.
+  const lastPlayed = new Map();
+  function throttled(name, minGapMs) {
+    const now = performance.now();
+    if (now - (lastPlayed.get(name) ?? -Infinity) < minGapMs) return true;
+    lastPlayed.set(name, now);
+    return false;
+  }
 
   function ensure() {
-    if (!audio.enabled) return null;
-    try {
-      if (!audio.ctx) {
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return null;
-        audio.ctx = new Ctx();
-        audio.master = audio.ctx.createGain();
-        audio.master.gain.value = 0.22;
-        audio.master.connect(audio.ctx.destination);
-      }
-      if (audio.ctx.state === 'suspended') void audio.ctx.resume();
-      return audio.ctx;
-    } catch {
-      return null;
-    }
+    if (ctx) return true;
+    const AudioContext = window.AudioContext ?? window.webkitAudioContext;
+    if (!AudioContext) return false;
+    ctx = new AudioContext();
+    master = ctx.createGain();
+    master.gain.value = muted ? 0 : 0.5;
+    master.connect(ctx.destination);
+    return true;
   }
 
-  function noiseBuffer(ctx, seconds) {
-    const buffer = ctx.createBuffer(1, Math.floor(ctx.sampleRate * seconds), ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
-    return buffer;
-  }
-
-  function burst(ctx, { duration, frequency, type = 'lowpass', gain = 0.5, slideTo = null }) {
-    const src = ctx.createBufferSource();
-    src.buffer = noiseBuffer(ctx, duration);
-    const filter = ctx.createBiquadFilter();
-    filter.type = type;
-    filter.frequency.value = frequency;
-    if (slideTo !== null) filter.frequency.exponentialRampToValueAtTime(slideTo, ctx.currentTime + duration);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(gain, ctx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
-    src.connect(filter);
-    filter.connect(g);
-    g.connect(audio.master);
-    src.start();
-    src.stop(ctx.currentTime + duration);
-  }
-
-  function tone(ctx, { frequency, endFrequency = null, duration, type = 'sine', gain = 0.3 }) {
+  function tone(freq, dur, type, vol, slideTo) {
+    if (!ensure() || muted) return;
+    const now = ctx.currentTime;
     const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
     osc.type = type;
-    osc.frequency.value = frequency;
-    if (endFrequency !== null) osc.frequency.exponentialRampToValueAtTime(endFrequency, ctx.currentTime + duration);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(gain, ctx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
-    osc.connect(g);
-    g.connect(audio.master);
-    osc.start();
-    osc.stop(ctx.currentTime + duration);
+    osc.frequency.setValueAtTime(freq, now);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, now + dur);
+    gain.gain.setValueAtTime(vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.start(now);
+    osc.stop(now + dur + 0.02);
+  }
+
+  function noise(dur, vol, low) {
+    if (!ensure() || muted) return;
+    const now = ctx.currentTime;
+    const length = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i += 1) {
+      data[i] = (Math.random() * 2 - 1) * (1 - i / length);
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = low;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(master);
+    src.start(now);
   }
 
   return {
-    // Call once on the first pointer or key gesture.
     unlock() {
       ensure();
+      if (ctx && ctx.state === 'suspended') ctx.resume();
     },
-    click() {
-      const ctx = ensure();
-      if (ctx) tone(ctx, { frequency: 660, duration: 0.06, type: 'triangle', gain: 0.15 });
+    setMuted(value) {
+      muted = value;
+      if (master) master.gain.value = value ? 0 : 0.5;
     },
+    isMuted() {
+      return muted;
+    },
+    /** A wooden knock when a part is placed. */
     place() {
-      const ctx = ensure();
-      if (ctx) {
-        tone(ctx, { frequency: 320, endFrequency: 520, duration: 0.09, type: 'triangle', gain: 0.2 });
-      }
+      tone(180, 0.09, 'triangle', 0.5, 120);
     },
-    thud(strength) {
-      const ctx = ensure();
-      if (!ctx) return;
-      const s = Math.max(0.05, Math.min(1, strength));
-      burst(ctx, { duration: 0.12, frequency: 220, gain: 0.25 + s * 0.45 });
+    /** The cannon's deep boom. */
+    fire() {
+      noise(0.4, 0.9, 900);
+      tone(70, 0.35, 'sine', 0.8, 38);
     },
-    pop() {
-      const ctx = ensure();
-      if (ctx) {
-        tone(ctx, { frequency: 900, endFrequency: 240, duration: 0.12, type: 'sine', gain: 0.3 });
-        burst(ctx, { duration: 0.08, frequency: 3000, type: 'highpass', gain: 0.15 });
-      }
+    /** A nail snapping under load. */
+    snap() {
+      if (throttled('snap', 90)) return;
+      noise(0.12, 0.6, 3200);
+      tone(900, 0.08, 'square', 0.18, 300);
     },
-    boom() {
-      const ctx = ensure();
-      if (!ctx) return;
-      burst(ctx, { duration: 0.7, frequency: 900, slideTo: 90, gain: 0.9 });
-      tone(ctx, { frequency: 110, endFrequency: 32, duration: 0.6, gain: 0.5 });
+    /** A soft thud when something scores. */
+    score() {
+      if (throttled('score', 120)) return;
+      tone(520, 0.12, 'sine', 0.4, 760);
     },
-    rocket() {
-      const ctx = ensure();
-      if (ctx) burst(ctx, { duration: 0.4, frequency: 1200, slideTo: 300, gain: 0.25 });
-    },
-    ring() {
-      const ctx = ensure();
-      if (!ctx) return;
-      tone(ctx, { frequency: 880, duration: 0.15, type: 'sine', gain: 0.25 });
-      tone(ctx, { frequency: 1318, duration: 0.25, type: 'sine', gain: 0.2 });
-    },
+    /** A small arpeggio on clearing a level. */
     win() {
-      const ctx = ensure();
-      if (!ctx) return;
-      [523, 659, 784, 1046].forEach((f, i) => {
-        setTimeout(() => tone(ctx, { frequency: f, duration: 0.3, type: 'triangle', gain: 0.25 }), i * 110);
+      const notes = [523, 659, 784, 1047];
+      notes.forEach((freq, i) => {
+        window.setTimeout(() => tone(freq, 0.22, 'triangle', 0.45), i * 110);
       });
     },
   };

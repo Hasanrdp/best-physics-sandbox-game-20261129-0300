@@ -1,405 +1,281 @@
-// Tumbleforge: build it, break it, launch it.
-// The game object owns the world, the parts, the score and the loop. It is
-// deliberately small: the physics lives in physics.js, the parts in
-// parts.js, the challenges in levels.js, the drawing in render.js, the
-// sounds in audio.js and the input in input.js.
+// Tumbleforge's main loop: screens, tools, the cannon, and the fixed-step
+// simulation. The loop runs at requestAnimationFrame but steps the world in
+// fixed 1/60s slices, so the physics never depends on the frame rate and a
+// screenshot taken after a fixed number of steps is reproducible.
 //
-// Shot mode: open the page with ?shot=<name>&seed=<n> and the game builds a
-// staged scene, runs it for a fixed number of steps, freezes, and sets
-// window.__shotReady so a screenshot script can capture the exact frame.
-
+// Screens: title -> play <-> paused, plus clear (star down) and over (out
+// of balls). The ?shot=name query stages a screenshot scene instead of the
+// title, paints twice, and sets window.__shotReady for the shot runner.
+import { createRenderer, SCREEN_TITLE, SCREEN_PLAY, SCREEN_PAUSED, SCREEN_CLEAR, SCREEN_OVER } from './render.js';
 import { createAudio } from './audio.js';
-import { attachInput } from './input.js';
-import { CHALLENGES, FLAG, RINGS, buildChallengeScene, challengeProgress } from './levels.js';
-import { makeRng } from './rng.js';
-import { GROUND_Y, WORLD_H, WORLD_W, clearWorld, createWorld, explode, stepWorld } from './physics.js';
-import { partCenter, removePart } from './parts.js';
-import { renderGame } from './render.js';
-import { buildShot } from './shots.js';
+import {
+  createInput, ACTION_CONFIRM, ACTION_PAUSE, ACTION_FIRE, ACTION_RESET, ACTION_MUTE, ACTION_NEXT,
+} from './input.js';
+import {
+  createWorld, stepWorld, addPart, removeBody, addNail, fireCannon, bodyAt,
+  bodiesAt, resetWorld, STEP, FIELD, CANNON,
+} from './world.js';
+import { LEVELS } from './levels.js';
+import { PARTS, TOOLS, NAIL_COST } from './parts.js';
+import { stageShot, stageOpening } from './shots.js';
 
-const FIXED_DT = 1 / 60;
-const BOX_COLORS = ['#5b8dd9', '#e07a3f', '#7fb069', '#c65d7b', '#8e6cc8'];
-const BALL_COLORS = ['#e14b4b', '#e8b93f', '#7fb069', '#5b8dd9', '#c65d7b'];
-const BALLOON_COLORS = ['#e86aa8', '#5b8dd9', '#e8b93f', '#7fb069', '#ff7a2f'];
+const canvas = document.getElementById('game');
+const renderer = createRenderer(canvas);
+const audio = createAudio();
+const input = createInput(canvas);
 
-export class Game {
-  constructor(canvas, options = {}) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
-    this.world = createWorld();
-    this.parts = [];
-    this.edges = [];
-    this.tool = 'plank';
-    this.challengeId = options.challenge || 'sandbox';
-    this.score = 0;
-    this.partsPlaced = 0;
-    this.ringsHit = new Set();
-    this.downBlocks = new Set();
-    this.banner = null;
-    this.drag = null;
-    this.grab = null;
-    this.paused = false;
-    this.cartDriving = false;
-    this.rocketsBurning = false;
-    this.challengeWon = false;
-    this.progressText = '';
-    this.shotMode = !!options.shot;
-    this.audio = createAudio(!this.shotMode);
-    this.rng = makeRng(options.seed ?? 20261129);
-    this.lastThudAt = 0;
-    this.rafId = 0;
-    this.accumulator = 0;
-    this.lastTime = 0;
-    attachInput(canvas, this);
-  }
+const params = new URLSearchParams(window.location.search);
+const shotName = params.get('shot');
+const shotSeed = Number(params.get('seed') ?? 1);
+void shotSeed;
 
-  nextBoxColor() {
-    return BOX_COLORS[this.rng.int(0, BOX_COLORS.length - 1)];
-  }
-
-  nextBallColor() {
-    return BALL_COLORS[this.rng.int(0, BALL_COLORS.length - 1)];
-  }
-
-  nextBalloonColor() {
-    return BALLOON_COLORS[this.rng.int(0, BALLOON_COLORS.length - 1)];
-  }
-
-  addPart(part) {
-    if (!part) return;
-    this.parts.push(part);
-    for (const e of part.edges) this.edges.push(e);
-    // Rockets and balloons weld themselves onto whatever they touch, so a
-    // rocket strapped to a cart carries the cart, and a balloon lifts a crate.
-    if (part.kind === 'rocket' || part.kind === 'balloon') {
-      const anchor = part.kind === 'rocket' ? part.particles[1] : part.particles[0];
-      let best = null;
-      let bestD = 36;
-      for (const p of this.world.particles) {
-        if (p.dead || p.pinned || p.part === part) continue;
-        if (p === anchor) continue;
-        const d = Math.hypot(p.x - anchor.x, p.y - anchor.y);
-        if (d < bestD) {
-          best = p;
-          bestD = d;
-        }
-      }
-      if (best) {
-        const c = { a: anchor, b: best, rest: bestD, stiffness: 1, kind: 'rod', broken: false };
-        this.world.constraints.push(c);
-        part.constraints.push(c);
-        part.data.weldedTo = best.part;
-      }
-    }
-  }
-
-  removePart(part) {
-    removePart(this.world, this.edges, this.parts, part);
-    if (part.kind === 'cart') this.cartDriving = false;
-  }
-
-  setTool(tool) {
-    this.tool = tool;
-    this.drag = null;
-    this.grab = null;
-  }
-
-  togglePause() {
-    this.paused = !this.paused;
-    this.audio.click();
-  }
-
-  clearParts() {
-    for (const part of [...this.parts]) removePart(this.world, this.edges, this.parts, part);
-    this.edges.length = 0;
-    this.cartDriving = false;
-    this.rocketsBurning = false;
-    this.ringsHit.clear();
-    this.downBlocks.clear();
-    this.challengeWon = false;
-    this.banner = null;
-    const rng = makeRng(20261129);
-    for (const part of buildChallengeScene(this.world, rng, this.challengeId)) {
-      this.addPart(part);
-    }
-    this.audio.click();
-  }
-
-  switchChallenge(id) {
-    if (!CHALLENGES.some((c) => c.id === id)) return;
-    this.challengeId = id;
-    this.score = 0;
-    this.partsPlaced = 0;
-    this.clearParts();
-    this.audio.click();
-  }
-
-  driveCart() {
-    if (this.challengeId === 'bridge') {
-      const cart = this.parts.find((p) => p.kind === 'cart');
-      if (cart) {
-        this.cartDriving = true;
-        this.audio.rocket();
-        this.showBanner('CART ROLLING!', 'Hold the bridge together…');
-        return;
-      }
-    }
-    if (this.challengeId === 'rocket') {
-      const rockets = this.parts.filter((p) => p.kind === 'rocket');
-      if (rockets.length > 0) {
-        this.rocketsBurning = true;
-        this.audio.rocket();
-        this.showBanner('IGNITION!', 'Rockets burning — fly through the rings!');
-        return;
-      }
-    }
-    this.showBanner('NOTHING TO LAUNCH', 'Build a cart or strap on a rocket first.');
-  }
-
-  showBanner(text, sub) {
-    this.banner = { text, sub: sub || '', at: this.world.time };
-  }
-
-  celebrateWin(text, sub) {
-    this.showBanner(text, sub);
-    this.audio.win();
-    const colors = ['#ffd94d', '#e14b4b', '#5b8dd9', '#7fb069', '#e86aa8'];
-    for (let i = 0; i < 60; i++) {
-      this.world.fx.push({
-        kind: 'confetti',
-        x: this.rng.range(200, WORLD_W - 200),
-        y: this.rng.range(80, 240),
-        vx: this.rng.range(-60, 60),
-        vy: this.rng.range(20, 120),
-        life: this.rng.range(1.2, 2.2),
-        size: this.rng.range(6, 12),
-        color: colors[this.rng.int(0, colors.length - 1)],
-      });
-    }
-  }
-
-  // One fixed step: motors and fuses first, then the physics, then the
-  // win checks and sounds.
-  update(dt) {
-    const { world } = this;
-    world.thrusters.length = 0;
-    // Cart motor: push the crate body forward while driving, capped at a
-    // sane rolling speed. The force goes on the body, not the wheels, so
-    // the motor cannot tip the cart over like a wheelie.
-    if (this.cartDriving) {
-      const cart = this.parts.find((p) => p.kind === 'cart');
-      if (cart) {
-        const corners = cart.data.body.data.corners;
-        const vx = (corners[0].x - corners[0].px) / dt;
-        if (vx < 260) {
-          for (const c of corners) world.thrusters.push({ p: c, ax: 500, ay: 0 });
-        }
-      }
-    }
-    // Rockets burn along their nose direction while they have fuel.
-    for (const part of this.parts) {
-      if (part.kind !== 'rocket') continue;
-      const [nose, tail] = part.particles;
-      if (!nose || !tail || nose.dead || tail.dead) continue;
-      const burning = this.rocketsBurning && part.data.fuel > 0;
-      part.data.thrusting = burning;
-      if (burning) {
-        part.data.fuel -= dt;
-        const dx = nose.x - tail.x;
-        const dy = nose.y - tail.y;
-        const len = Math.hypot(dx, dy) || 1;
-        world.thrusters.push({ p: tail, ax: (dx / len) * 15000, ay: (dy / len) * 15000 });
-        // A little smoke from the nozzle.
-        if (world.steps % 3 === 0) {
-          world.fx.push({
-            kind: 'smoke',
-            x: tail.x,
-            y: tail.y,
-            vx: -(dx / len) * 40,
-            vy: -(dy / len) * 40 + 20,
-            life: 0.6,
-            size: 6,
-          });
-        }
-      }
-    }
-    // The grab tool drags one particle toward the pointer.
-    if (this.grab && this.grab.particle && !this.grab.particle.dead) {
-      const p = this.grab.particle;
-      p.x += (this.grab.x - p.x) * 0.35;
-      p.y += (this.grab.y - p.y) * 0.35;
-      p.px = p.x;
-      p.py = p.y;
-    }
-    stepWorld(world, this.edges, dt);
-    // Wheels roll: spin their spokes from how fast they are moving.
-    for (const part of this.parts) {
-      if (part.kind === 'wheel') {
-        const p = part.particles[0];
-        if (p && !p.dead) part.data.angle += ((p.x - p.px) / dt / part.data.radius) * dt;
-      } else if (part.kind === 'cart') {
-        for (const sub of part.data.wheelParts || []) {
-          const p = sub.particles[0];
-          if (p && !p.dead) sub.data.angle += ((p.x - p.px) / dt / sub.data.radius) * dt;
-        }
-      }
-    }
-    // Balloons hover: their lift fades out above y=400 and is gone by
-    // y=120, so they bob in the sky instead of piling up on the ceiling.
-    // A soft spring pulls any balloon that drifted too high back down
-    // toward y=200, killing the upward speed it arrived with.
-    for (const part of this.parts) {
-      if (part.kind !== 'balloon') continue;
-      const p = part.particles[0];
-      if (!p || p.dead) continue;
-      const lift = Math.max(0, Math.min(1, (p.y - 120) / 280));
-      p.gravityScale = -0.55 * lift;
-      // Pull the previous position down, which slows the rise: a balloon
-      // that drifted too high loses its upward speed and sinks back.
-      if (p.y < 220) p.py -= (220 - p.y) * 0.02;
-    }
-    // Bombs tick down and blow up.
-    for (const part of [...this.parts]) {
-      if (part.kind !== 'bomb') continue;
-      part.data.fuse -= dt;
-      if (part.data.fuse <= 0) {
-        const c = partCenter(part);
-        if (c) explode(world, c.x, c.y, 140, 950);
-        this.audio.boom();
-        this.removePart(part);
-      }
-    }
-    // Balloons pop when they are slammed hard enough.
-    for (const part of [...this.parts]) {
-      if (part.kind !== 'balloon' || part.data.popped) continue;
-      const p = part.particles[0];
-      if (!p || p.dead) continue;
-      const speed = Math.hypot(p.x - p.px, p.y - p.py) / dt;
-      if (speed > 950) {
-        part.data.popped = true;
-        this.audio.pop();
-        for (let i = 0; i < 8; i++) {
-          world.fx.push({
-            kind: 'dust',
-            x: p.x,
-            y: p.y,
-            vx: this.rng.range(-120, 120),
-            vy: this.rng.range(-120, 40),
-            life: 0.5,
-            size: 3,
-          });
-        }
-        this.removePart(part);
-      }
-    }
-    // Rings: any rocket or cart part passing through one scores it.
-    if (this.challengeId === 'rocket') {
-      for (let i = 0; i < RINGS.length; i++) {
-        if (this.ringsHit.has(i)) continue;
-        const ring = RINGS[i];
-        for (const part of this.parts) {
-          if (part.kind !== 'rocket' && part.kind !== 'cart' && part.kind !== 'balloon') continue;
-          const c = partCenter(part);
-          if (c && Math.hypot(c.x - ring.x, c.y - ring.y) < ring.r) {
-            this.ringsHit.add(i);
-            this.score += 100;
-            this.audio.ring();
-            this.showBanner(`RING ${i + 1} OF ${RINGS.length}!`, '+100 points');
-            break;
-          }
-        }
-      }
-    }
-    // Tower blocks that fell off the ledge score 10 each, once.
-    if (this.challengeId === 'tower') {
-      for (const part of this.parts) {
-        if (part.kind !== 'box' || this.downBlocks.has(part.id)) continue;
-        const c = partCenter(part);
-        if (!c) continue;
-        if (c.y > 560 || c.x < 920 || c.x > 1280) {
-          this.downBlocks.add(part.id);
-          this.score += 10;
-        }
-      }
-    }
-    // A hard landing thuds, throttled so a collapse does not deafen.
-    if (world.time - this.lastThudAt > 0.15) {
-      for (const p of world.particles) {
-        if (p.dead || p.pinned) continue;
-        const vy = (p.y - p.py) / dt;
-        if (p.y + p.r >= GROUND_Y - 1 && vy > 420 && p.py + p.r < GROUND_Y) {
-          this.audio.thud(vy / 900);
-          this.lastThudAt = world.time;
-          break;
-        }
-      }
-    }
-    // Win checks.
-    const progress = challengeProgress(this);
-    this.progressText = progress.text;
-    if (progress.done && !this.challengeWon) {
-      this.challengeWon = true;
-      this.score += 500;
-      if (this.challengeId === 'bridge') this.celebrateWin('BRIDGE CROSSED! +500', 'The cart reached the flag.');
-      else if (this.challengeId === 'tower') this.celebrateWin('TOWER TOPPLED! +500', 'Twelve blocks off the ledge.');
-      else if (this.challengeId === 'rocket') this.celebrateWin('ALL RINGS FLOWN! +500', 'A flawless Rocket Run.');
-    }
-  }
-
-  render() {
-    renderGame(this.ctx, this);
-  }
-
-  start() {
-    const loop = (t) => {
-      this.rafId = requestAnimationFrame(loop);
-      if (this.lastTime === 0) this.lastTime = t;
-      let elapsed = (t - this.lastTime) / 1000;
-      this.lastTime = t;
-      if (elapsed > 0.25) elapsed = 0.25;
-      if (!this.paused && !this.shotMode) {
-        this.accumulator += elapsed;
-        let n = 0;
-        while (this.accumulator >= FIXED_DT && n < 4) {
-          this.update(FIXED_DT);
-          this.accumulator -= FIXED_DT;
-          n++;
-        }
-        if (n === 4) this.accumulator = 0;
-      }
-      this.render();
-    };
-    this.rafId = requestAnimationFrame(loop);
-  }
+let world = createWorld(0);
+let screen = SCREEN_TITLE;
+let tool = 'plank';
+let budget = LEVELS[0].budget;
+let drag = null; // { x0, y0 } while a plank is being dragged out.
+let nailPick = null;
+let best = 0;
+try {
+  best = Number(window.localStorage.getItem('tumbleforge-best') ?? 0) || 0;
+} catch {
+  best = 0;
 }
 
-function readShotParams() {
-  const params = new URLSearchParams(window.location.search);
-  const shot = params.get('shot');
-  const seed = Number(params.get('seed') || '7');
-  const challenge = params.get('challenge') || 'sandbox';
-  return { shot, seed, challenge };
+const TOOL_BY_KEY = new Map(TOOLS.map((t) => [t.key, t.kind]));
+
+/** Point the cannon at the mouse, clamped to the useful arc. */
+function aimCannon() {
+  const dx = input.state.x - CANNON.x;
+  const dy = input.state.y - CANNON.y;
+  if (dx <= 0 && dy > 0) return;
+  const angle = Math.atan2(dy, dx);
+  world.cannonAngle = Math.max(-1.35, Math.min(0.15, angle));
 }
 
-export function bootGame(canvas) {
-  const { shot, seed, challenge } = readShotParams();
-  const game = new Game(canvas, { shot: !!shot, seed, challenge });
-  window.__game = game;
-  if (shot) {
-    // Staged screenshot: build the scene, run it for a fixed number of
-    // steps, freeze, and tell the screenshot script the frame is ready.
-    const steps = buildShot(game, shot, seed);
-    for (let i = 0; i < steps; i++) game.update(FIXED_DT);
-    game.paused = true;
-    game.render();
-    window.__shotReady = true;
-    window.__shotSteps = steps;
+function costOf(kind) {
+  if (kind === 'nail') return NAIL_COST;
+  if (kind === 'erase') return 0;
+  return PARTS[kind]?.cost ?? 0;
+}
+
+/** Try to place a part; refunds nothing and returns true when it lands. */
+function placePart(kind, x, y, angle) {
+  const cost = costOf(kind);
+  if (budget < cost) return false;
+  const body = addPart(world, kind, x, y, angle);
+  if (!body) return false;
+  budget -= cost;
+  audio.place();
+  return true;
+}
+
+function onPress() {
+  audio.unlock();
+  const { x, y } = input.state;
+  if (screen === SCREEN_TITLE) {
+    screen = SCREEN_PLAY;
+    return;
+  }
+  if (screen === SCREEN_CLEAR || screen === SCREEN_OVER) return;
+  if (screen === SCREEN_PAUSED) return;
+  // Clicking inside the toolbar picks a tool.
+  if (x < 130 && y > 86 && y < 86 + TOOLS.length * 62 + 30) {
+    const index = Math.floor((y - 118) / 62);
+    if (index >= 0 && index < TOOLS.length) {
+      tool = TOOLS[index].kind;
+      nailPick = null;
+      drag = null;
+    }
+    return;
+  }
+  // A click near the cannon fires it.
+  if (Math.hypot(x - CANNON.x, y - CANNON.y) < 60) {
+    if (fireCannon(world)) audio.fire();
+    return;
+  }
+  if (tool === 'plank') {
+    drag = { x0: x, y0: y };
+    return;
+  }
+  if (tool === 'nail') {
+    const found = bodiesAt(world, x, y);
+    if (found.length >= 2) {
+      if (budget < NAIL_COST) return;
+      if (addNail(world, found[0], found[1], x, y)) {
+        budget -= NAIL_COST;
+        audio.place();
+      }
+    } else if (found.length === 1) {
+      nailPick = { body: found[0], x, y };
+    }
+    return;
+  }
+  if (tool === 'erase') {
+    const body = bodyAt(world, x, y);
+    if (body) removeBody(world, body);
+    return;
+  }
+  placePart(tool, x, y, 0);
+}
+
+function onRelease() {
+  if (screen !== SCREEN_PLAY || tool !== 'plank' || !drag) return;
+  const { x, y } = input.state;
+  const dx = x - drag.x0;
+  const dy = y - drag.y0;
+  const length = Math.hypot(dx, dy);
+  if (length < 24) {
+    drag = null;
+    return;
+  }
+  const angle = Math.atan2(dy, dx);
+  // A dragged plank stretches up to three standard planks long, and costs
+  // one plank's price per standard length.
+  const units = Math.min(3, Math.max(1, Math.round(length / (PARTS.plank.hw * 2))));
+  const cost = units * PARTS.plank.cost;
+  if (budget < cost) {
+    drag = null;
+    return;
+  }
+  const body = addPart(world, 'plank', drag.x0 + dx / 2, drag.y0 + dy / 2, angle);
+  if (body) {
+    body.hw = (PARTS.plank.hw * units * 2) / 2;
+    body.mass = PARTS.plank.mass * units;
+    budget -= cost;
+    audio.place();
+  }
+  drag = null;
+}
+
+function handleEvents(events) {
+  for (const event of events) {
+    if (event.type === 'break') audio.snap();
+    else if (event.type === 'score') audio.score();
+    else if (event.type === 'win') {
+      audio.win();
+      screen = SCREEN_CLEAR;
+      if (world.score > best) {
+        best = world.score;
+        try {
+          window.localStorage.setItem('tumbleforge-best', String(best));
+        } catch {
+          // Storage may be unavailable; the best score is a nicety.
+        }
+      }
+    }
+  }
+  if (world.lost && screen === SCREEN_PLAY) screen = SCREEN_OVER;
+}
+
+function nextLevel() {
+  const next = world.levelIndex + 1;
+  if (next >= LEVELS.length) {
+    world = createWorld(0);
   } else {
-    const rng = makeRng(seed);
-    for (const part of buildChallengeScene(game.world, rng, game.challengeId)) {
-      game.addPart(part);
-    }
-    game.start();
+    world = createWorld(next);
   }
-  return game;
+  budget = world.level.budget;
+  screen = SCREEN_PLAY;
+  drag = null;
+  nailPick = null;
+}
+
+function resetLevel() {
+  resetWorld(world);
+  budget = world.level.budget;
+  screen = SCREEN_PLAY;
+  drag = null;
+  nailPick = null;
+}
+
+// ---- the fixed-step loop ----------------------------------------------------
+
+let accumulator = 0;
+let lastTime = performance.now();
+
+function frame(now) {
+  const elapsed = Math.min(0.1, (now - lastTime) / 1000);
+  lastTime = now;
+
+  const toolKey = input.takeTool();
+  if (toolKey && TOOL_BY_KEY.has(toolKey)) {
+    tool = TOOL_BY_KEY.get(toolKey);
+    nailPick = null;
+    drag = null;
+  }
+  const actions = input.takeActions();
+  if (actions & ACTION_CONFIRM) {
+    if (screen === SCREEN_TITLE) screen = SCREEN_PLAY;
+    else if (screen === SCREEN_CLEAR) nextLevel();
+    else if (screen === SCREEN_OVER) resetLevel();
+  }
+  if (actions & ACTION_PAUSE) {
+    if (screen === SCREEN_PLAY) screen = SCREEN_PAUSED;
+    else if (screen === SCREEN_PAUSED) screen = SCREEN_PLAY;
+  }
+  if (actions & ACTION_FIRE) {
+    if (screen === SCREEN_PLAY && fireCannon(world)) audio.fire();
+  }
+  if (actions & ACTION_RESET) {
+    if (screen !== SCREEN_TITLE) resetLevel();
+  }
+  if (actions & ACTION_MUTE) audio.setMuted(!audio.isMuted());
+  if (actions & ACTION_NEXT) {
+    if (screen === SCREEN_CLEAR) nextLevel();
+  }
+  if (input.takePress()) onPress();
+  if (input.takeRelease()) onRelease();
+
+  if (screen === SCREEN_PLAY) {
+    aimCannon();
+    accumulator += elapsed;
+    while (accumulator >= STEP) {
+      const events = stepWorld(world, STEP);
+      handleEvents(events);
+      accumulator -= STEP;
+    }
+  }
+
+  renderer.draw({
+    world,
+    screen,
+    tool,
+    mouse: { x: input.state.x, y: input.state.y },
+    drag: drag ? { angle: Math.atan2(input.state.y - drag.y0, input.state.x - drag.x0) } : null,
+    budget,
+    affordable: budget >= costOf(tool),
+  });
+  window.requestAnimationFrame(frame);
+}
+
+// ---- boot -------------------------------------------------------------------
+
+if (shotName) {
+  const staged = stageShot(shotName);
+  if (staged) {
+    world = staged.world;
+    screen = SCREEN_PLAY;
+    tool = staged.hud.tool;
+    budget = world.level.budget;
+  } else {
+    const opening = stageOpening();
+    world = opening.world;
+    screen = SCREEN_PLAY;
+    tool = opening.hud.tool;
+  }
+  // Two paints so fonts and the first frame settle, then signal readiness.
+  // The pointer sits offscreen, so no placement ghost is painted at the
+  // corner of the shot.
+  const shotDraw = { world, screen, tool, mouse: { x: -100, y: -100 }, drag: null, budget, affordable: true };
+  renderer.draw(shotDraw);
+  renderer.draw(shotDraw);
+  window.__shotReady = true;
+} else {
+  const opening = stageOpening();
+  world = opening.world;
+  screen = SCREEN_TITLE;
+  tool = opening.hud.tool;
+  budget = world.level.budget;
+  window.requestAnimationFrame(frame);
 }
