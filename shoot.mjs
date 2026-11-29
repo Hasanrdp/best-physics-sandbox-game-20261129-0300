@@ -1,215 +1,192 @@
-// Takes Tumbleforge's screenshots with headless Chromium over CDP, using
-// only Node's standard library. It serves game/ locally, opens each staged
-// shot from shots.json, waits for the game to say the frame is ready, and
-// captures a JPEG. It also records every console error and uncaught
-// exception, and fails loudly when any shot errors.
+// Tumbleforge's screenshot runner. For each shot in shots.json it serves
+// the game, opens the staged scene in headless Chrome through the DevTools
+// protocol, waits for window.__shotReady, captures a 1280x720 screenshot,
+// converts it to JPEG with ffmpeg and checks the result: under 256 KiB, at
+// least 480 px on the short side, and no console errors or failed requests
+// on the page. Exit code 0 means every shot passed; anything else prints
+// what failed.
 //
-// Usage:
-//   node shoot.mjs [--shots-only] [--smoke]
-//   --shots-only  take the four screenshots and stop (no live play-test)
-//   --smoke       play-test the game with real mouse events instead
-
-import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
+// The plain --screenshot flag cannot be used here: it captures before the
+// module scripts paint, so every shot came out as the blank canvas colour.
+// Driving Chrome over CDP waits for the game's own ready flag instead.
+//
+// Usage: node shoot.mjs [--port N] [--seed N] [--out DIR]
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, existsSync, statSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import http from 'node:http';
 
-const CHROME = '/home/hatch/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome';
-const PORT = 8080;
-const CDP_PORT = 9224;
-const ENTRY = fileURLToPath(new URL('.', import.meta.url));
-const SHOTS = JSON.parse(readFileSync(join(ENTRY, 'shots.json'), 'utf8'));
-const shotsOnly = process.argv.includes('--shots-only');
-const smokeOnly = process.argv.includes('--smoke');
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function waitFor(url, timeoutMs = 30000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return true;
-    } catch { /* not up yet */ }
-    await sleep(200);
-  }
-  throw new Error(`timed out waiting for ${url}`);
+const here = fileURLToPath(new URL('.', import.meta.url));
+const root = here;
+const args = process.argv.slice(2);
+function flag(name, fallback) {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : fallback;
 }
+const PORT = Number(flag('--port', '8123'));
+const SEED = Number(flag('--seed', '1'));
+const OUT = flag('--out', join(root, 'screenshots'));
+const TMP = join(root, '.shots-tmp');
 
-const errors = [];
-const exceptions = [];
+const CHROME = process.env.CHROME
+  ?? join(process.env.HOME ?? '', '.cache/ms-playwright/chromium-1255/chrome-linux64/chrome');
+const DEBUG_PORT = 9222;
 
-class Cdp {
-  constructor(wsUrl) {
-    this.ws = new WebSocket(wsUrl);
-    this.nextId = 1;
-    this.pending = new Map();
-    this.ws.onmessage = (event) => {
-      const msg = JSON.parse(event.data);
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
-        else resolve(msg.result);
-      }
-      if (msg.method === 'Runtime.exceptionThrown') {
-        exceptions.push(msg.params.exceptionDetails?.text ?? JSON.stringify(msg.params.exceptionDetails));
-      }
-      if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
-        errors.push(msg.params.args.map((a) => a.value ?? a.description ?? '').join(' '));
-      }
+const shots = JSON.parse(readFileSync(join(root, 'shots.json'), 'utf8'));
+mkdirSync(OUT, { recursive: true });
+mkdirSync(TMP, { recursive: true });
+
+function waitForServer(timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const probe = () => {
+      http.get({ host: '127.0.0.1', port: PORT, path: '/index.html' }, (res) => {
+        res.resume();
+        resolve();
+      }).on('error', () => {
+        if (Date.now() - started > timeoutMs) reject(new Error('server did not start'));
+        else setTimeout(probe, 200);
+      });
     };
-  }
+    probe();
+  });
+}
 
-  ready() {
-    return new Promise((resolve, reject) => {
-      this.ws.onopen = resolve;
-      this.ws.onerror = reject;
-    });
-  }
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
-  send(method, params = {}) {
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
+async function connectPage() {
+  for (let i = 0; i < 50; i += 1) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`);
+      const targets = await res.json();
+      const page = targets.find((t) => t.type === 'page');
+      if (page) return page.webSocketDebuggerUrl;
+    } catch { /* not up yet */ }
+    await sleep(300);
   }
+  throw new Error('chrome devtools did not come up');
+}
 
-  async evaluate(expression) {
-    const res = await this.send('Runtime.evaluate', { expression, returnByValue: true });
-    if (res.exceptionDetails) throw new Error(`evaluate failed: ${res.exceptionDetails.text}`);
-    return res.result?.value;
-  }
-
-  async waitFor(expression, timeoutMs = 30000) {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      if (await this.evaluate(expression)) return true;
-      await sleep(200);
+function makeClient(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  let id = 0;
+  const pending = new Map();
+  const events = [];
+  ws.onmessage = (msg) => {
+    const data = JSON.parse(msg.data);
+    if (data.id && pending.has(data.id)) {
+      pending.get(data.id)(data);
+      pending.delete(data.id);
+    } else if (data.method) {
+      events.push(data);
     }
-    throw new Error(`timed out waiting for ${expression}`);
+  };
+  const ready = new Promise((resolve) => { ws.onopen = resolve; });
+  function send(method, params = {}) {
+    const mid = ++id;
+    return new Promise((resolve) => {
+      pending.set(mid, resolve);
+      ws.send(JSON.stringify({ id: mid, method, params }));
+    });
   }
-
-  async screenshot() {
-    const res = await this.send('Page.captureScreenshot', { format: 'jpeg', quality: 85 });
-    return Buffer.from(res.data, 'base64');
-  }
-
-  close() {
-    this.ws.close();
-  }
+  return { ws, ready, send, events };
 }
 
-async function newTab(url) {
-  const res = await fetch(`http://localhost:${CDP_PORT}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' });
-  if (!res.ok) throw new Error(`new tab failed: ${res.status}`);
-  return res.json();
-}
-
-async function takeShots(cdp) {
-  mkdirSync(join(ENTRY, 'screenshots'), { recursive: true });
-  for (const shot of SHOTS) {
-    const url = `http://localhost:${PORT}/${shot.query}`;
-    await cdp.send('Page.navigate', { url });
-    await cdp.waitFor('window.__shotReady === true', 30000);
-    const bytes = await cdp.screenshot();
-    const path = join(ENTRY, 'screenshots', shot.name);
-    writeFileSync(path, bytes);
-    const kb = (bytes.length / 1024).toFixed(1);
-    console.log(`shot ${shot.name}: ${bytes.length} bytes (${kb} KiB)${bytes.length > 262144 ? '  OVER 256 KiB!' : ''}`);
-    const state = await cdp.evaluate(`({
-      parts: window.__game.parts.length,
-      particles: window.__game.world.particles.filter(p => !p.dead).length,
-      steps: window.__game.world.steps,
-      score: window.__game.score,
-    })`);
-    console.log(`  state: ${JSON.stringify(state)}`);
-  }
-}
-
-async function smokeTest(cdp) {
-  await cdp.send('Page.navigate', { url: `http://localhost:${PORT}/` });
-  await cdp.waitFor('window.__game !== undefined', 15000);
-  await sleep(1500);
-  const before = await cdp.evaluate('window.__game.world.particles.filter(p => !p.dead).length');
-  console.log(`smoke: ${before} live particles after load`);
-  // Spawn parts through the real input path: real mouse events on the canvas.
-  const clicks = [
-    { tool: 'box', x: 300, y: 300 },
-    { tool: 'ball', x: 400, y: 200 },
-    { tool: 'wheel', x: 500, y: 300 },
-    { tool: 'balloon', x: 200, y: 200 },
-    { tool: 'bomb', x: 700, y: 300 },
-  ];
-  for (const c of clicks) {
-    await cdp.evaluate(`window.__game.setTool('${c.tool}')`);
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: c.x, y: c.y, button: 'left', clickCount: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: c.x, y: c.y, button: 'left', clickCount: 1 });
-    await sleep(120);
-  }
-  // Drag a plank across the chasm.
-  await cdp.evaluate(`window.__game.setTool('plank')`);
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 520, y: 600, button: 'left', clickCount: 1 });
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 660, y: 600, button: 'left' });
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 660, y: 600, button: 'left', clickCount: 1 });
-  await sleep(2500);
-  const after = await cdp.evaluate(`({
-    parts: window.__game.parts.length,
-    particles: window.__game.world.particles.filter(p => !p.dead).length,
-    steps: window.__game.world.steps,
-    score: window.__game.score,
-  })`);
-  console.log(`smoke: after play-test ${JSON.stringify(after)}`);
-  if (after.parts < 10) throw new Error(`smoke failed: only ${after.parts} parts after placing 6`);
-  if (after.steps < 60) throw new Error(`smoke failed: simulation barely stepped (${after.steps})`);
-  console.log('smoke: PASS — tools place parts, the simulation runs, nothing threw');
+function toJpeg(pngPath, jpgPath) {
+  const result = spawnSync('ffmpeg', [
+    '-y', '-loglevel', 'error', '-i', pngPath, '-q:v', '4', jpgPath,
+  ], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`ffmpeg failed: ${result.stderr}`);
 }
 
 async function main() {
-  const server = spawn('node', ['serve.ts', '--port', String(PORT)], { cwd: ENTRY, stdio: 'ignore' });
+  const server = spawn(process.execPath, ['serve.ts', '--port', String(PORT)], {
+    cwd: root,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let serverLog = '';
+  server.stdout.on('data', (c) => { serverLog += c.toString(); });
+  server.stderr.on('data', (c) => { serverLog += c.toString(); });
   const chrome = spawn(CHROME, [
-    '--headless=new',
-    `--remote-debugging-port=${CDP_PORT}`,
-    '--window-size=1280,768',
-    '--no-sandbox',
-    '--enable-unsafe-swiftshader',
-    '--hide-scrollbars',
-    '--force-device-scale-factor=1',
-    'about:blank',
+    '--headless=new', '--disable-gpu', '--no-sandbox',
+    `--remote-debugging-port=${DEBUG_PORT}`,
+    '--window-size=1280,720', 'about:blank',
   ], { stdio: 'ignore' });
+  const failures = [];
   try {
-    await waitFor(`http://localhost:${PORT}/`);
-    await waitFor(`http://localhost:${CDP_PORT}/json/version`);
-    const tab = await newTab('about:blank');
-    const cdp = new Cdp(tab.webSocketDebuggerUrl);
-    await cdp.ready();
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 768, deviceScaleFactor: 1, mobile: false });
-    if (smokeOnly) {
-      await smokeTest(cdp);
-    } else {
-      await takeShots(cdp);
-      if (!shotsOnly) await smokeTest(cdp);
+    await waitForServer();
+    const client = makeClient(await connectPage());
+    await client.ready;
+    await client.send('Runtime.enable');
+    await client.send('Page.enable');
+    await client.send('Log.enable');
+    await client.send('Emulation.setDeviceMetricsOverride', {
+      width: 1280, height: 720, deviceScaleFactor: 1, mobile: false,
+    });
+    for (const shot of shots) {
+      const seed = shot.seed ?? SEED;
+      const url = `http://127.0.0.1:${PORT}/index.html?shot=${encodeURIComponent(shot.name)}&seed=${seed}`;
+      client.events.length = 0;
+      await client.send('Page.navigate', { url });
+      let ready = false;
+      for (let i = 0; i < 20; i += 1) {
+        await sleep(500);
+        const result = await client.send('Runtime.evaluate', { expression: 'window.__shotReady', returnByValue: true });
+        if (result.result?.result?.value === true) {
+          ready = true;
+          break;
+        }
+      }
+      if (!ready) {
+        failures.push(`${shot.name}: __shotReady never became true`);
+        continue;
+      }
+      const pngPath = join(TMP, `${shot.name}.png`);
+      const jpgPath = join(OUT, `${shot.name}.jpg`);
+      const capture = await client.send('Page.captureScreenshot', { format: 'png' });
+      if (!capture.result?.data) {
+        failures.push(`${shot.name}: capture failed: ${JSON.stringify(capture).slice(0, 300)}`);
+        continue;
+      }
+      writeFileSync(pngPath, Buffer.from(capture.result.data, 'base64'));
+      toJpeg(pngPath, jpgPath);
+      const size = statSync(jpgPath).size;
+      const probe = spawnSync('ffprobe', [
+        '-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height', '-of', 'csv=p=0', jpgPath,
+      ], { encoding: 'utf8' });
+      const [w, h] = (probe.stdout ?? '').trim().split(',').map(Number);
+      const problems = [];
+      if (size > 256 * 1024) problems.push(`size ${size} bytes exceeds 256 KiB`);
+      if (w !== 1280 || h !== 720) problems.push(`dimensions ${w}x${h}, expected 1280x720`);
+      for (const event of client.events) {
+        if (event.method === 'Runtime.exceptionThrown') {
+          problems.push(`uncaught exception: ${JSON.stringify(event.params.exceptionDetails).slice(0, 300)}`);
+        } else if (event.method === 'Log.entryAdded' && event.params.entry.level === 'error') {
+          problems.push(`console error: ${event.params.entry.text} ${event.params.entry.url ?? ''}`);
+        }
+      }
+      if (problems.length > 0) failures.push(`${shot.name}: ${problems.join('; ')}`);
+      else console.log(`${shot.name}: ${jpgPath} ${size} bytes ${w}x${h} OK`);
     }
-    cdp.close();
+    client.ws.close();
   } finally {
-    chrome.kill();
-    server.kill();
+    chrome.kill('SIGTERM');
+    server.kill('SIGTERM');
+    rmSync(TMP, { recursive: true, force: true });
   }
-  if (errors.length > 0 || exceptions.length > 0) {
-    console.error(`console errors (${errors.length}):`);
-    for (const e of errors) console.error(`  ${e}`);
-    console.error(`uncaught exceptions (${exceptions.length}):`);
-    for (const e of exceptions) console.error(`  ${e}`);
+  if (failures.length > 0) {
+    for (const failure of failures) console.error(`FAIL ${failure}`);
     process.exitCode = 1;
   } else {
-    console.log('no console errors, no uncaught exceptions');
+    console.log(`All ${shots.length} shots OK`);
   }
 }
 
-main().catch((err) => {
-  console.error(`shoot failed: ${err.message}`);
-  process.exitCode = 1;
+main().catch((error) => {
+  console.error(error.message);
+  process.exit(1);
 });

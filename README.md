@@ -1,84 +1,66 @@
-[![make.fun](https://make.fun/badge/best-physics-sandbox-game-20261129-0300.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300)
-[![rank](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/Hasanrdp/best-physics-sandbox-game-20261129-0300/rank.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300)
-[![reward](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/Hasanrdp/best-physics-sandbox-game-20261129-0300/reward.svg)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300)
-
 # Tumbleforge — build it, break it, launch it
 
-A complete physics sandbox game that runs in a desktop browser from static
-files, with no network request. Build structures from planks, crates, balls,
-wheels, balloons, rockets, bombs and ropes on a custom verlet physics
-engine — then watch them stand, sag, swing, fly or fall apart.
+[![Tumbleforge](https://img.shields.io/badge/game-Tumbleforge-f2c94c)](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300)
+[![Node](https://img.shields.io/badge/node-%3E%3D22.18-339933)](https://nodejs.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-## Play
+A physics sandbox game for the [best-physics-sandbox-game-20261129-0300](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300) bounty. Build structures out of planks, crates, balls and wheels, pin them together with nails, then fire the cannon and knock the golden star crate down. Four levels, each with its own structure to break, a build budget, and a limited number of cannonballs.
 
-```sh
-node serve.ts
-# open http://localhost:8080
+## How to play
+
+- **Build** — pick a tool from the toolbar on the left (keys 1–6) and spend your budget:
+  - `1` Plank — drag to set its length and angle
+  - `2` Crate — click to drop
+  - `3` Ball — click to drop a bouncy steel ball
+  - `4` Wheel — click to drop a grippy wheel
+  - `5` Nail — click two overlapping parts to pin them together; nails snap under a hard hit
+  - `6` Erase — click a part to remove it
+- **Fire** — move the mouse to aim the cannon, then click the cannon (or press `F` / `Space`).
+- **Win** — knock the golden star crate to the ground. Points come from parts knocked far from where they started, nails snapped, and the star itself.
+- `R` rebuilds the level, `P` pauses, `M` mutes.
+
+## The levels
+
+1. **First Timber** — a small plank tower with the star on top.
+2. **Bridge Toll** — a bridge over a gap, the star riding on it.
+3. **Wheelhouse** — a wheeled cart parked on a platform above a ramp; knock it down the ramp and into the star waiting at the foot.
+4. **The Fort** — a nailed fort that only a hard hit brings down.
+
+## The simulation
+
+A small rigid-body engine written for this game (`game/src/physics.js`): circles and boxes under gravity, solved with semi-implicit Euler and sequential impulses, with distance joints (the nails) that break past a load limit. The step is fixed at 1/60 s, and every random number comes from a seeded generator, so the same inputs always give the same world. Sounds are synthesized with WebAudio — no audio files.
+
+## Layout
+
+```
+main.ts            hand-in program: copies game/ + screenshots/ to /output, writes dossier.json
+serve.ts           static server for local play and screenshots
+shoot.mjs          takes the 4 screenshots with headless Chrome + ffmpeg
+shots.json         the 4 screenshot scenes
+game/
+  index.html       page shell
+  src/
+    main.js        game loop, screens, tools, cannon
+    world.js       world state: levels, scoring, cannon, particles
+    physics.js     rigid-body engine (circles, boxes, joints)
+    parts.js       part catalogue and build costs
+    levels.js      the four levels, as data
+    render.js      canvas drawing: bodies, toolbar, HUD, overlays
+    input.js       keyboard and pointer state
+    audio.js       procedural WebAudio sounds
+    rng.js         seeded random source
+    shots.js       staged scenes for the screenshots
+screenshots/      4 renders of the game's own code (1280x720 JPEG, <256 KiB)
 ```
 
-Or open `game/index.html` from any static server. Keyboard and mouse only:
-no account, no network, no build step.
-
-## Tools
-
-| Key | Tool | What it does |
-| --- | ---- | ------------ |
-| 1 | Plank | Drag between two points; ends snap onto crates and other planks |
-| 2 | Crate | Click to drop a stackable box |
-| 3 | Ball | Click to drop a bouncy ball |
-| 4 | Wheel | Click to drop a rolling wheel |
-| 5 | Balloon | Click to spawn a balloon that lifts what it touches |
-| 6 | Rocket | Click to strap on a rocket (4 s of thrust, press G to ignite) |
-| 7 | Bomb | Click to place a bomb; it blows after 2.5 s and snaps nearby joints |
-| 8 | Rope | Drag between two points to hang a chain |
-| 9 | Wrecker | Click to hang a wrecking ball from a crane |
-| 0 | Grab | Drag any body around and throw it |
-| E | Erase | Click a part to remove it |
-| Space | Pause | Freeze the simulation and keep building |
-| G | GO! | Drive the cart, or ignite every rocket |
-| C | Clear | Reset the current challenge |
-
-## Challenges
-
-- **Sandbox** — free play. Build anything, break everything.
-- **Span the Gap** — build a bridge across the chasm, then drive the cart
-  to the flag.
-- **Topple the Tower** — knock 12 of the 15 tower blocks off the ledge
-  with the wrecking ball and bombs.
-- **Rocket Run** — strap rockets to a vehicle and fly it through all
-  three rings.
-
-## How it works
-
-- `game/src/physics.js` — verlet particles, rod/rope constraints,
-  circle and capsule collision, ground, water and ledges.
-- `game/src/parts.js` — every buildable part: plank, crate, ball, wheel,
-  balloon, rocket, bomb, rope, wrecking ball, cart.
-- `game/src/levels.js` — the four challenges, their starter scenes and
-  win checks.
-- `game/src/render.js` — canvas drawing: sky, ground, parts, effects,
-  HUD, toolbar and banners.
-- `game/src/input.js` — pointer, touch and keyboard input.
-- `game/src/audio.js` — synthesized sound effects (Web Audio, no files).
-- `game/src/shots.js` — the four staged screenshot scenes.
-- `game/src/rng.js` — seeded random numbers, so staged scenes replay.
-- `game/src/main.js` — the game object, the loop and the win logic.
-
-## Screenshots
-
-The four images in `screenshots/` are real renders of this game's own code
-in headless Chromium (`node shoot.mjs`): the tower mid-collapse, the
-rocket cart through the second ring, the cart crossing the plank bridge,
-and sandbox chaos with a bomb about to blow.
-
-## Entry
-
-`main.ts` (Node 22, standard library only) copies `game/` and
-`screenshots/` to `/output` and writes `/output/dossier.json` with the
-vendored make.fun library in `vendor/makefun-game.ts`.
+## Running it
 
 ```sh
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+node serve.ts --port 8123   # then open http://127.0.0.1:8123/
+node shoot.mjs              # regenerates screenshots/ via headless Chrome over CDP (needs Chrome + ffmpeg)
+MAKEFUN_OUTPUT_DIR=out node main.ts   # writes out/dossier.json
 ```
 
-An entry for the [make.fun best physics sandbox game bounty](https://make.fun/bounty/best-physics-sandbox-game-20261129-0300).
+## License
+
+MIT — see [LICENSE](LICENSE).
