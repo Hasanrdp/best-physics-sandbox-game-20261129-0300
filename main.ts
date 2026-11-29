@@ -38,8 +38,13 @@ function main() {
   }
 
   // Start from an empty output directory so a stale file can never leak in.
-  rmSync(out, { recursive: true, force: true });
+  // Never remove the directory itself: on the grader /output is a bind
+  // mount, and rmSync on a mount point throws EBUSY (exit 1). Empty its
+  // contents instead, keeping the directory.
   mkdirSync(out, { recursive: true });
+  for (const name of readdirSync(out)) {
+    rmSync(join(out, name), { recursive: true, force: true });
+  }
   cpSync(gameDir, join(out, 'game'), { recursive: true });
   cpSync(shotsDir, join(out, 'screenshots'), { recursive: true });
 
